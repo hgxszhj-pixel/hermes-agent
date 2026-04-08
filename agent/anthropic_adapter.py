@@ -1054,11 +1054,22 @@ def convert_messages_to_anthropic(
                     tool_result_ids.add(block.get("tool_use_id"))
     for m in result:
         if m["role"] == "assistant" and isinstance(m["content"], list):
-            m["content"] = [
+            original_len = len(m["content"])
+            filtered = [
                 b
                 for b in m["content"]
                 if b.get("type") != "tool_use" or b.get("id") in tool_result_ids
             ]
+            # If any tool_use was stripped, the thinking block signature is no
+            # longer valid (it was signed over the full original content).
+            # Drop thinking/redacted_thinking blocks to avoid HTTP 400
+            # "Invalid signature in thinking block".
+            if len(filtered) != original_len:
+                filtered = [
+                    b for b in filtered
+                    if b.get("type") not in ("thinking", "redacted_thinking")
+                ]
+            m["content"] = filtered
             if not m["content"]:
                 m["content"] = [{"type": "text", "text": "(tool call removed)"}]
 
@@ -1082,6 +1093,29 @@ def convert_messages_to_anthropic(
             if not m["content"]:
                 m["content"] = [{"type": "text", "text": "(tool result removed)"}]
 
+    # Strip ALL thinking/redacted_thinking blocks from every assistant message.
+    #
+    # Anthropic signs thinking blocks against the full turn context. Any
+    # upstream mutation — context compression, history trimming, session
+    # reload, injected reminders, serialization round-trips, prompt cache
+    # boundary shifts — invalidates the signature and causes HTTP 400
+    # "Invalid signature in thinking block" on replay.
+    #
+    # Thinking blocks are OPTIONAL on replay. Omitting them loses extended
+    # reasoning continuity across tool_use turns, but the conversation still
+    # works correctly. Invalid signatures, on the other hand, are a hard
+    # failure. Trade reasoning continuity for reliability.
+    for m in result:
+        if m["role"] != "assistant" or not isinstance(m["content"], list):
+            continue
+        stripped = [
+            b for b in m["content"]
+            if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))
+        ]
+        if not stripped:
+            stripped = [{"type": "text", "text": "(thinking elided)"}]
+        m["content"] = stripped
+
     # Enforce strict role alternation (Anthropic rejects consecutive same-role messages)
     fixed = []
     for m in result:
@@ -1102,7 +1136,15 @@ def convert_messages_to_anthropic(
                         curr_content = [{"type": "text", "text": curr_content}]
                     fixed[-1]["content"] = prev_content + curr_content
             else:
-                # Consecutive assistant messages — merge text content
+                # Consecutive assistant messages — merge text content.
+                # Drop thinking blocks from the *second* message: their
+                # signature was computed against a different turn boundary
+                # and becomes invalid once merged.
+                if isinstance(m["content"], list):
+                    m["content"] = [
+                        b for b in m["content"]
+                        if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))
+                    ]
                 prev_blocks = fixed[-1]["content"]
                 curr_blocks = m["content"]
                 if isinstance(prev_blocks, list) and isinstance(curr_blocks, list):
